@@ -11,6 +11,15 @@ from app.seed import SEED_ROWS
 
 
 class Store:
+    """业务模块记录与内部台账的持久化。
+
+    业务模块记录放在 modules 表，模块清单与概览统计只读它；
+    统一版本解析回执、对照运行等内部台账放在 internal_buckets 表，
+    不进入模块清单，也不参与概览统计。
+    """
+
+    INTERNAL_BUCKETS = ("resolution", "comparison_run")
+
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,29 +35,52 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS internal_buckets "
+                "(name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+            )
+            db.executemany(
+                "INSERT OR IGNORE INTO internal_buckets VALUES (?,?)",
+                [(name, "[]") for name in self.INTERNAL_BUCKETS],
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def _table(self, name):
+        return "internal_buckets" if name in self.INTERNAL_BUCKETS else "modules"
+
     @contextmanager
-    def edit(self, module):
+    def transact(self, *names):
+        """一次写事务覆盖多个记录集：校验期间持有的快照在提交前保持一致。
+
+        只有事务开头点名的记录集会被写回；事务内读其他模块仍是即时读，
+        与单模块 edit 的原有语义一致。
+        """
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            cache = {}
+            for name in dict.fromkeys(names):
+                cache[name] = self.read(db, name)
+            token = self.active.set((db, cache))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield cache
+                for name, records in cache.items():
+                    db.execute(
+                        f"UPDATE {self._table(name)} SET records=? WHERE name=?",
+                        (json.dumps(records, ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
-    @staticmethod
-    def read(db, module):
+    @contextmanager
+    def edit(self, module):
+        with self.transact(module):
+            yield
+
+    def read(self, db, module):
         row = db.execute(
-            "SELECT records FROM modules WHERE name=?", (module,)
+            f"SELECT records FROM {self._table(module)} WHERE name=?", (module,)
         ).fetchone()
         return json.loads(row[0]) if row else []
 
@@ -58,8 +90,11 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, cache = active
+            # 只有事务点名的记录集持有快照；其余模块即时读，改动不落账。
+            if module in cache:
+                return cache[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
